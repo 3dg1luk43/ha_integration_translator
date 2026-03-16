@@ -10,6 +10,7 @@ This repository contains `translate.py`, a script that translates integration lo
 - Detects and updates keys changed in English using git baseline data
 - Removes keys deleted from English source files
 - Preserves placeholder arguments such as `{entity}` and `{value}`
+- Supports per-language translation locks to protect manually curated strings
 - Updates frontend card translation objects in JavaScript (`const TRANSLATIONS = { ... }`)
 - Supports `--all` mode from Home Assistant language metadata
 
@@ -36,6 +37,35 @@ Options:
 - `--all` Generate for all Home Assistant supported languages
 - `--retranslate` Retranslate all existing keys
 - `--card-file <path>` Update card translations in JS file
+- `--locks-file <path>` Optional JSON file of keys that must not be auto-overwritten
+
+## Protecting Manual Translations (Locks)
+
+When a translator submits improved locale text via PR, you can lock those keys so future auto-runs do not overwrite them.
+
+Default lock file path:
+
+- `<translations_dir>/.translation-locks.json`
+
+Example:
+
+```json
+{
+	"cs": [
+		"options.step.manage_profiles.title",
+		"options.common_text.*"
+	],
+	"de": [
+		"entity.sensor.profile_cycle_count.name"
+	]
+}
+```
+
+Rules:
+
+- Exact key lock: `a.b.c`
+- Prefix lock with wildcard: `a.b.*` (locks all nested keys)
+- Missing keys are still created automatically (locks protect existing manual values from overwrite)
 
 ## Card Translation Support
 

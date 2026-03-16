@@ -33,6 +33,57 @@ LANG_API_MAP = {
 
 ARGUMENTS_REGEX = re.compile("{.*?}")
 TRANSLATIONS_MARKER = "const TRANSLATIONS ="
+DEFAULT_LOCKS_FILENAME = ".translation-locks.json"
+
+# Matches named HA/Jinja-style placeholders: {key}, {key:format}, etc.
+# Does NOT match numeric-only tokens like {0}, {1} (used as transport tokens).
+_PH_RE = re.compile(r"\{([^{}\d][^{}]*)\}")
+_NUM_TOKEN_RE = re.compile(r"\{(\d+)\}")
+
+
+def _tokenize(text: str) -> tuple:
+    """Replace named {placeholder} patterns with numeric transport tokens {0}, {1}…
+
+    Google Translate reliably preserves numeric format tokens like {0}, {1},
+    whereas it often translates or corrupts named placeholders like {avg} → {prům}.
+    Returns (tokenized_text, original_slots_list).
+    """
+    slots: list = []
+
+    def _sub(m: re.Match) -> str:
+        slots.append(m.group(0))  # store full "{name}" original
+        return f"{{{len(slots) - 1}}}"
+
+    return _PH_RE.sub(_sub, text), slots
+
+
+def _detokenize(text: str, slots: list) -> str:
+    """Restore named placeholders from numeric transport tokens.
+
+    Handles minor translator mutations such as added spaces inside the token
+    (e.g. Google inserting a non-breaking space: "{ 0 }" → normalised to "{0}").
+    """
+    # Normalise whitespace Google may insert inside numeric tokens.
+    text = re.sub(r"\{\s*(\d+)\s*\}", r"{\1}", text)
+
+    def _sub(m: re.Match) -> str:
+        try:
+            idx = int(m.group(1))
+            return slots[idx] if idx < len(slots) else m.group(0)
+        except (ValueError, IndexError):
+            return m.group(0)
+
+    return _NUM_TOKEN_RE.sub(_sub, text)
+
+
+def _get_source_placeholders(source: str) -> list:
+    """Return all full {placeholder} tokens from source text."""
+    return re.findall(r"\{[^{}]+\}", source)
+
+
+def _check_missing(source: str, translated: str) -> list:
+    """Return list of full {…} tokens from source that don't appear in translated."""
+    return [ph for ph in _get_source_placeholders(source) if ph not in translated]
 
 
 def is_ci_environment():
@@ -48,6 +99,58 @@ def save_json(path, data):
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write('\n') # Add trailing newline
+
+
+def load_translation_locks(path):
+    """Load optional per-language lock rules.
+
+    File format:
+    {
+      "cs": ["options.step.manage_profiles.title", "options.common_text.*"],
+      "de": ["entity.sensor.profile_cycle_count.name"]
+    }
+
+    Alternative wrapper format is also accepted:
+    { "languages": { ...same as above... } }
+    """
+    lock_path = Path(path)
+    if not lock_path.exists():
+        return {}
+
+    try:
+        raw = load_json(lock_path)
+    except Exception as exc:
+        print(f"Warning: Could not parse locks file {lock_path}: {exc}")
+        return {}
+
+    if not isinstance(raw, dict):
+        print(f"Warning: Locks file {lock_path} must be a JSON object. Ignoring.")
+        return {}
+
+    if "languages" in raw and isinstance(raw["languages"], dict):
+        raw = raw["languages"]
+
+    locks = {}
+    for lang_code, rules in raw.items():
+        if not isinstance(rules, list):
+            continue
+        cleaned = [rule.strip() for rule in rules if isinstance(rule, str) and rule.strip()]
+        if cleaned:
+            locks[lang_code] = cleaned
+
+    return locks
+
+
+def is_key_locked(key, lock_rules):
+    """Return True when key matches an exact lock or prefix wildcard lock."""
+    for rule in lock_rules:
+        if rule.endswith(".*"):
+            prefix = rule[:-2]
+            if key == prefix or key.startswith(prefix + "."):
+                return True
+        elif key == rule:
+            return True
+    return False
 
 
 def flatten_dict(d, parent_key='', sep='.'):
@@ -285,16 +388,91 @@ def parse_card_translations_from_content(content):
     return content, start, end, translations
 
 
-def apply_placeholder_fixes(source_text, translated_text):
-    source_matches = ARGUMENTS_REGEX.findall(source_text)
-    translated_matches = ARGUMENTS_REGEX.findall(translated_text)
-    for idx, translated_match in enumerate(translated_matches):
-        if idx < len(source_matches) and source_matches[idx] != translated_match:
-            translated_text = translated_text.replace(translated_match, source_matches[idx])
-    return translated_text
+def apply_placeholder_fixes(source_text: str, translated_text: str) -> str:
+    """Post-translation placeholder repair (fallback path).
+
+    Primary protection is pre-translation tokenisation via _tokenize/_detokenize.
+    This fallback handles any {…} patterns that survived but got their *name*
+    translated (e.g. {avg} → {prům}), by positional matching.
+    """
+    source_phs = _get_source_placeholders(source_text)
+    if not source_phs:
+        return translated_text  # nothing to check
+
+    # If all placeholders are already intact, nothing to do.
+    if all(ph in translated_text for ph in source_phs):
+        return translated_text
+
+    # Positional repair: find whatever {…} patterns exist in the translation
+    # and replace them with the corresponding source placeholders by position.
+    translated_phs = re.findall(r"\{[^{}]+\}", translated_text)
+    result = translated_text
+    for idx, trans_ph in enumerate(translated_phs):
+        if idx < len(source_phs) and trans_ph != source_phs[idx]:
+            result = result.replace(trans_ph, source_phs[idx], 1)
+
+    # Final check — warn if still incomplete.
+    still_missing = _check_missing(source_text, result)
+    if still_missing:
+        print(f"      ⚠ Placeholder repair incomplete, still missing: {still_missing}")
+    return result
 
 
-def update_language_map(en_map, target_map, changed_keys, retranslate, lang_code, target_lang_api):
+def _safe_translate_batch(batch_keys, batch_source, target_lang_api):
+    """Translate a source batch with full placeholder protection.
+
+    Steps:
+      1. Tokenise: replace named {placeholders} with numeric {0}, {1} transport tokens.
+      2. Translate the tokenised strings (Google preserves numeric tokens reliably).
+      3. Detokenise: restore original placeholder names.
+      4. Validate: if any placeholder is missing, retry that entry individually.
+      5. Fallback: if retry also fails, keep the source text and warn loudly.
+
+    Returns list of translated strings aligned 1-to-1 with batch_source.
+    """
+    tokenized_batch = []
+    slots_batch = []
+    for text in batch_source:
+        tok, slots = _tokenize(text)
+        tokenized_batch.append(tok)
+        slots_batch.append(slots)
+
+    translated_tokenized = translate_batch_resilient(tokenized_batch, target_lang_api)
+
+    results = []
+    for key, source, trans_tok, slots in zip(batch_keys, batch_source, translated_tokenized, slots_batch):
+        translated = _detokenize(trans_tok, slots)
+        missing = _check_missing(source, translated)
+
+        if missing:
+            print(f"      ⚠ Missing placeholders {missing} for key '{key}', retrying individually...")
+            tok2, slots2 = _tokenize(source)
+            translated2 = translate_text(tok2, target_lang_api)
+            translated2 = _detokenize(translated2, slots2)
+            if not _check_missing(source, translated2):
+                translated = translated2
+            else:
+                # Last-resort positional repair before giving up.
+                translated2 = apply_placeholder_fixes(source, translated2)
+                if not _check_missing(source, translated2):
+                    translated = translated2
+                else:
+                    print(f"      ⚠ All repair attempts failed for key '{key}', keeping source text.")
+                    translated = source
+
+        results.append(translated)
+    return results
+
+
+def update_language_map(
+    en_map,
+    target_map,
+    changed_keys,
+    retranslate,
+    lang_code,
+    target_lang_api,
+    translate_if_same_as_source=False,
+):
     """Update one language map based on en_map and return (updated_map, did_change, success)."""
     updated_map = dict(target_map)
     did_change = False
@@ -311,7 +489,14 @@ def update_language_map(en_map, target_map, changed_keys, retranslate, lang_code
     for key, en_text in en_map.items():
         if not isinstance(en_text, str):
             continue
-        if retranslate or key not in updated_map or key in changed_keys:
+        stale_source_copy = (
+            translate_if_same_as_source
+            and key in updated_map
+            and isinstance(updated_map.get(key), str)
+            and updated_map.get(key) == en_text
+            and lang_code != "en"
+        )
+        if retranslate or key not in updated_map or key in changed_keys or stale_source_copy:
             keys_to_translate.append(key)
             texts_to_translate.append(en_text)
 
@@ -326,10 +511,10 @@ def update_language_map(en_map, target_map, changed_keys, retranslate, lang_code
         batch_texts = texts_to_translate[i: i + batch_size]
         print(f"    Batch {i // batch_size + 1}: Translating {len(batch_keys)} items...")
 
-        translated_texts = translate_batch_resilient(batch_texts, target_lang_api)
+        translated_texts = _safe_translate_batch(batch_keys, batch_texts, target_lang_api)
 
-        for key, source_text, translated_text in zip(batch_keys, batch_texts, translated_texts):
-            updated_map[key] = apply_placeholder_fixes(source_text, translated_text)
+        for key, translated_text in zip(batch_keys, translated_texts):
+            updated_map[key] = translated_text
             did_change = True
 
         time.sleep(1.0)
@@ -371,6 +556,7 @@ def process_card_translations(card_file_path, languages, retranslate):
             retranslate=retranslate,
             lang_code=lang_code,
             target_lang_api=target_lang_api,
+            translate_if_same_as_source=True,
         )
 
         if not success:
@@ -467,11 +653,26 @@ def main():
             "defaults to <translations_dir>/../www/ha-washdata-card.js"
         ),
     )
+    argparser.add_argument(
+        "--locks-file",
+        dest="locks_file",
+        help=(
+            "Optional JSON file with per-language keys to protect from auto-overwrite; "
+            f"defaults to <translations_dir>/{DEFAULT_LOCKS_FILENAME}"
+        ),
+    )
+    argparser.add_argument(
+        "--card-only",
+        dest="card_only",
+        action="store_true",
+        help="Skip integration locale JSON updates and process only card translations.",
+    )
 
     args = argparser.parse_args()
 
     translations_dir = Path(args.translations_dir)
     en_file = translations_dir / "en.json"
+    locks_file = Path(args.locks_file) if args.locks_file else translations_dir / DEFAULT_LOCKS_FILENAME
 
     if not en_file.exists():
         print(f"Error: {en_file} not found.")
@@ -509,92 +710,106 @@ def main():
 
     print(f"Processing translations for {', '.join(languages)} in {translations_dir}")
 
+    locked_keys_by_lang = load_translation_locks(locks_file)
+    if locked_keys_by_lang:
+        total_locks = sum(len(v) for v in locked_keys_by_lang.values())
+        print(f"Loaded {total_locks} translation lock rules from {locks_file}")
+
     retranslate = args.retranslate
 
-    # 1. Identify changed keys in en.json
-    changed_keys_in_en, en_flat = get_git_diff_keys(str(en_file))
-    print(f"Found {len(changed_keys_in_en)} changed/added keys in en.json")
+    if not args.card_only:
+        # 1. Identify changed keys in en.json
+        changed_keys_in_en, en_flat = get_git_diff_keys(str(en_file))
+        print(f"Found {len(changed_keys_in_en)} changed/added keys in en.json")
 
-    # 2. Iterate over all other json files
-    for lang_code in languages:
-        file = translations_dir / f"{lang_code}.json"
+        # 2. Iterate over all other json files
+        for lang_code in languages:
+            file = translations_dir / f"{lang_code}.json"
 
-        # Map HA language codes to Google Translate codes if necessary
-        # deep-translator uses ISO 639-1 mostly.
-        # Common mappings:
-        target_lang_api = LANG_API_MAP.get(lang_code, lang_code)
+            # Map HA language codes to Google Translate codes if necessary
+            # deep-translator uses ISO 639-1 mostly.
+            # Common mappings:
+            target_lang_api = LANG_API_MAP.get(lang_code, lang_code)
 
-        if not target_lang_api:
-            print(f"{lang_code} not supported")
-            continue
+            if not target_lang_api:
+                print(f"{lang_code} not supported")
+                continue
 
-        print(f"Processing {lang_code} (API: {target_lang_api})...")
+            print(f"Processing {lang_code} (API: {target_lang_api})...")
 
-        new_file = retranslate
-        target_data = {}
-        target_flat = {}
-        if not retranslate:
+            new_file = retranslate
+            target_data = {}
+            target_flat = {}
             try:
                 target_data = load_json(file)
                 target_flat = flatten_dict(target_data)
+                new_file = False
             except FileNotFoundError:
                 # Language file does not exist yet, nothing to worry about.
                 new_file = True
             except Exception:
                 print(f"Error decoding {file}, starting fresh.")
+                new_file = True
 
-        keys_to_translate = []
-        original_texts_to_translate = []
+            lang_locks = locked_keys_by_lang.get(lang_code, [])
+            if lang_locks:
+                print(f"  Applying {len(lang_locks)} lock rules for {lang_code}")
 
-        for k, en_text in en_flat.items():
-            if k not in target_flat:
-                keys_to_translate.append(k)
-                original_texts_to_translate.append(en_text)
-            elif k in changed_keys_in_en:
-                keys_to_translate.append(k)
-                original_texts_to_translate.append(en_text)
+            keys_to_translate = []
+            original_texts_to_translate = []
 
-        keys_to_remove = [k for k in target_flat if k not in en_flat]
-        if keys_to_remove:
-            print(f"  Removing {len(keys_to_remove)} deleted keys.")
-            for k in keys_to_remove:
-                del target_flat[k]
+            for k, en_text in en_flat.items():
+                if k not in target_flat:
+                    keys_to_translate.append(k)
+                    original_texts_to_translate.append(en_text)
+                elif retranslate and not is_key_locked(k, lang_locks):
+                    keys_to_translate.append(k)
+                    original_texts_to_translate.append(en_text)
+                elif k in changed_keys_in_en and not is_key_locked(k, lang_locks):
+                    keys_to_translate.append(k)
+                    original_texts_to_translate.append(en_text)
 
-        if not keys_to_translate and not keys_to_remove:
-            print(f"  No changes needed for {lang_code}.")
-            continue
+            keys_to_remove = [k for k in target_flat if k not in en_flat]
+            if keys_to_remove:
+                print(f"  Removing {len(keys_to_remove)} deleted keys.")
+                for k in keys_to_remove:
+                    del target_flat[k]
 
-        if keys_to_translate:
-            print(f"  Translating {len(keys_to_translate)} keys to {lang_code}...")
+            if not keys_to_translate and not keys_to_remove:
+                print(f"  No changes needed for {lang_code}.")
+                continue
 
-            # Batch translate
-            # deep-translator might have smaller limits per request or rate limits
-            # batch_size=20 is safe
-            batch_size = 20
-            for i in range(0, len(keys_to_translate), batch_size):
-                batch_keys = keys_to_translate[i : i + batch_size]
-                batch_texts = original_texts_to_translate[i : i + batch_size]
+            if keys_to_translate:
+                print(f"  Translating {len(keys_to_translate)} keys to {lang_code}...")
 
-                print(f"    Batch {i//batch_size + 1}: Translating {len(batch_keys)} items...")
-                translated_texts = translate_batch_resilient(batch_texts, target_lang_api)
+                # Batch translate
+                # deep-translator might have smaller limits per request or rate limits
+                # batch_size=20 is safe
+                batch_size = 20
+                for i in range(0, len(keys_to_translate), batch_size):
+                    batch_keys = keys_to_translate[i : i + batch_size]
+                    batch_texts = original_texts_to_translate[i : i + batch_size]
 
-                for k, b_text, t_text in zip(batch_keys, batch_texts, translated_texts):
-                    target_flat[k] = apply_placeholder_fixes(b_text, t_text)
+                    print(f"    Batch {i//batch_size + 1}: Translating {len(batch_keys)} items...")
+                    translated_texts = _safe_translate_batch(batch_keys, batch_texts, target_lang_api)
 
-                # Rate limiting logic for free API
-                time.sleep(1.0)
+                    for k, t_text in zip(batch_keys, translated_texts):
+                        target_flat[k] = t_text
 
-            final_data = unflatten_dict(target_flat)
-            save_json(file, final_data)
-            if new_file:
-                print(f"  Created {file}")
+                    # Rate limiting logic for free API
+                    time.sleep(1.0)
+
+                final_data = unflatten_dict(target_flat)
+                save_json(file, final_data)
+                if new_file:
+                    print(f"  Created {file}")
+                else:
+                    print(f"  Updated {file}")
             else:
+                # Only removals happened, save it
+                final_data = unflatten_dict(target_flat)
+                save_json(file, final_data)
                 print(f"  Updated {file}")
-        else:
-            # Only removals happened, save it
-            final_data = unflatten_dict(target_flat)
-            save_json(file, final_data)
-            print(f"  Updated {file}")
 
     card_file = (
         Path(args.card_file)
@@ -603,10 +818,13 @@ def main():
     )
 
     # In --all mode, enforce HA language list as source of truth and remove extra locales.
-    if args.all_languages:
+    if args.all_languages and not args.card_only:
         supported_with_en = set(ha_languages)
         supported_with_en.add("en")
         remove_unsupported_translation_files(translations_dir, supported_with_en)
+    if args.all_languages:
+        supported_with_en = set(ha_languages)
+        supported_with_en.add("en")
         prune_unsupported_card_languages(card_file, supported_with_en)
 
     process_card_translations(card_file, languages, retranslate)
