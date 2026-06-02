@@ -4,15 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ha-integration-translator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone translation utility for Home Assistant integration locale files"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "requests>=2.31.0",
+  # argostranslate is the primary, local/offline engine (heavy: ctranslate2).
+  "argostranslate>=1.9.0",
+  # deep-translator powers the Google fallback engine.
   "deep-translator>=1.11.4",
+  "requests>=2.31.0",
 ]
 license = { file = "LICENSE" }
 authors = [
   { name = "Lukas Bandura" },
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.0",
 ]
