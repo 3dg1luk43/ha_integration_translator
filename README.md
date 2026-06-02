@@ -2,29 +2,58 @@
 
 Standalone translation utility for Home Assistant custom integrations.
 
-This repository contains `translate.py`, a script that translates integration locale files from canonical `en.json` into Home Assistant-supported languages using `deep-translator`.
+This repository contains `translate.py`, a script that translates integration locale files from canonical `en.json` into Home Assistant-supported languages. By default it uses a **local, offline engine** ([argos-translate](https://github.com/argosopentech/argos-translate)) and falls back to **Google** (`deep-translator`) for languages argos cannot reach. It protects placeholders and markdown/formatting against corruption, and keeps contributor translations in sync without churning them.
 
 ## Features
 
 - Translates missing keys from `en.json` into target languages
-- Detects and updates keys changed in English using git baseline data
+- Re-translates a key only when its English source actually changed
 - Removes keys deleted from English source files
-- Preserves placeholder arguments such as `{entity}` and `{value}`
-- Supports per-language translation locks to protect manually curated strings
+- **Local-first engine:** offline `argos-translate` (default, fast, no rate limits) with automatic fallback to Google — re-evaluated for every language, and per string: if argos breaks structure or returns the text untranslated, Google is tried for just that string
+- **Structural protection + validation:** preserves placeholders (`{entity}`, `{value}`), newline layout (`\n` / `\n\n`), and markdown/formatting (`**bold**`, `[links](url)`, `` `code` ``, HTML). Translations that drop or mangle any of these are retried, repaired, and — as a last resort — kept as the source string rather than committed broken
+- **Untranslated detection:** a value that comes back identical to its English source (and isn't just a placeholder/symbol) is treated as not translated — it triggers the next engine in the chain and is reported in the logs
+- **Provenance manifest:** a sidecar `.translation-meta.json` records whether each value is machine-generated or human-edited, so contributor PR translations are not churned by automatic runs
+- Per-language translation locks for keys you want left alone unless English changes
 - Updates frontend card translation objects in JavaScript (`const TRANSLATIONS = { ... }`)
 - Supports `--all` mode from Home Assistant language metadata
+- **Zero-fuss local setup:** auto-creates a `.venv` and installs dependencies on first run
 
 ## Requirements
 
 - Python 3.10+
+- `argostranslate` (primary, local/offline engine)
+- `deep-translator` (Google fallback engine)
 - `requests`
-- `deep-translator`
 
-Install dependencies:
+## Setup
+
+### Local (automatic)
+
+Just run the script. If the required libraries are not importable, it looks for a
+`.venv` in the current directory: it re-uses one if present, or creates it,
+installs `requirements.txt`, and asks you to re-run (subsequent runs use the
+`.venv` automatically).
+
+```bash
+python3 translate.py custom_components/ha_washdata/translations de
+# -> first run creates .venv + installs deps, then re-run the same command
+```
+
+Prefer to manage your own environment? Install dependencies yourself and the
+bootstrap stays out of the way:
 
 ```bash
 pip install -r requirements.txt
 ```
+
+The auto-bootstrap is **disabled in CI** and can be turned off anywhere with
+`--no-bootstrap` or `HA_TRANSLATOR_NO_BOOTSTRAP=1` (for example if you only use
+`--engine google` and want to skip the heavy `argostranslate` install).
+
+### CI/CD
+
+Use the bundled GitHub Action (see below) — it installs `requirements.txt` and
+caches argos models on the runner; no `.venv` is created.
 
 ## Usage
 
@@ -35,13 +64,67 @@ python3 translate.py <translations_dir> [languages...] [options]
 Options:
 
 - `--all` Generate for all Home Assistant supported languages
-- `--retranslate` Retranslate all existing keys
+- `--retranslate` Force re-translation of existing keys (still respects locks and human edits)
+- `--engine {auto,argos,google}` Translation engine (default `auto`)
 - `--card-file <path>` Update card translations in JS file
-- `--locks-file <path>` Optional JSON file of keys that must not be auto-overwritten
+- `--locks-file <path>` Optional JSON file of keys to leave alone unless English changes
+- `--meta-file <path>` Provenance manifest path (default `<dir>/.translation-meta.json`)
+- `--sync-meta` Reconcile the manifest with files on disk (no translation)
+- `--no-bootstrap` Do not auto-create/use a `.venv` or install dependencies
 
-## Protecting Manual Translations (Locks)
+## Translation Engines
 
-When a translator submits improved locale text via PR, you can lock those keys so future auto-runs do not overwrite them.
+The `--engine` option selects how text is translated:
+
+- `auto` (default): use the **local, offline argos** engine for every language it supports (fast, no network, no rate limits) and **fall back to Google** for languages argos cannot reach (for example `af`, `bs`, `cy`, `eu`, `gsw`, `ka`, `mk`). The fallback is also applied **per string**: if argos drops a placeholder/markup or returns the text untranslated, just that string is retried with Google.
+- `argos`: force the local engine, no Google fallback. Languages without an argos model are skipped; strings argos leaves untranslated are reported.
+- `google`: force the online Google engine (`deep-translator`).
+
+Argos downloads a small `en → <lang>` model on first use and caches it locally
+(`~/.local/share/argos-translate`). Argos also auto-pivots through English when
+the intermediate models are installed.
+
+## Protecting Contributor Translations
+
+Protection only blocks **unnecessary** changes. The guiding rule:
+
+> The script never overwrites a translation that is still valid for the current
+> English, but a **real translation need always wins** — if the English source
+> changed, the key is re-translated even if it was locked or human-edited
+> (because the existing translation is now for outdated English).
+
+So a contributor's PR translation is kept as long as its English source is
+unchanged; once that English string changes, the translation is refreshed.
+
+### 1. Provenance manifest (`.translation-meta.json`)
+
+The script records, per `(language, key)`, whether a value is `machine` or
+`human` and a hash of the English source it corresponds to. On later runs a key
+is (re)translated when it is missing or when its English source changed
+(detected via the manifest `src` hash, independent of git history); otherwise it
+is left untouched.
+
+The manifest is maintained from **both sides**:
+
+- the translator writes `origin: machine` for every value it generates;
+- `--sync-meta` (and the matching GitHub Action) scans the files and promotes any
+  value that changed outside the script — i.e. a merged contributor PR — to
+  `origin: human`.
+
+Recommended bootstrap once, then let the Action keep it current:
+
+```bash
+# Mark known hand-curated keys via locks first (see below), then baseline:
+python3 translate.py ./custom_components/ha_washdata/translations --all --sync-meta \
+  --card-file ./custom_components/ha_washdata/www/ha-washdata-card.js
+```
+
+### 2. Locks (`.translation-locks.json`)
+
+Locks list keys you want left alone by the blunt `--retranslate` flag. They are
+recorded as `human` during `--sync-meta`. Note that, by design, **a lock does
+not block a genuine update**: if the English source for a locked key changes, it
+is still re-translated (the old translation no longer matches the English).
 
 Default lock file path:
 
@@ -65,7 +148,8 @@ Rules:
 
 - Exact key lock: `a.b.c`
 - Prefix lock with wildcard: `a.b.*` (locks all nested keys)
-- Missing keys are still created automatically (locks protect existing manual values from overwrite)
+- Missing keys are still created automatically
+- A lock resists `--retranslate`, but an English change still re-translates the key
 
 ## Card Translation Support
 
@@ -115,34 +199,49 @@ Card-only style run (for one language target set):
 python3 translate.py ./custom_components/ha_washdata/translations de --card-file ./custom_components/ha_washdata/www/ha-washdata-card.js
 ```
 
-## GitHub Action Template
+## GitHub Action
 
-This repository provides a reusable composite action at:
+There is **one** reusable composite action, and it does everything: it
+reconciles the manifest (recording contributor PR edits as `human`) and then
+translates any keys whose English source changed.
 
 - `3dg1luk43/ha_integration_translator/.github/actions/translate@main`
 
-You can call it from any repository workflow after checkout.
+Copy the single workflow template into your repo at
+`.github/workflows/translate.yml`:
 
-Minimal usage:
+- `examples/translate-workflow-template.yml`
+
+It runs on pushes to your default branch that touch `en.json`, `strings.json`,
+translation files, or the card JS — so it covers both new English strings and
+merged contributor translation PRs. Minimal usage:
 
 ```yaml
-name: Translate Integration Strings
-
 on:
-	workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "custom_components/**/translations/*.json"
+      - "custom_components/**/strings.json"
+      - "custom_components/**/www/*.js"
+
+permissions:
+  contents: write
 
 jobs:
-	translate:
-		runs-on: ubuntu-latest
-		steps:
-			- uses: actions/checkout@v4
-
-			- name: Run translator action
-				uses: 3dg1luk43/ha_integration_translator/.github/actions/translate@main
-				with:
-					translations_dir: custom_components/ha_washdata/translations
-					all_languages: "true"
-					card_file: custom_components/ha_washdata/www/ha-washdata-card.js
+  translate:
+    runs-on: ubuntu-latest
+    if: ${{ github.actor != 'github-actions[bot]' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: 3dg1luk43/ha_integration_translator/.github/actions/translate@main
+        with:
+          translations_dir: custom_components/ha_washdata/translations
+          all_languages: "true"
+          card_file: custom_components/ha_washdata/www/ha-washdata-card.js
+      # ...then commit & push the changes (see the full template).
 ```
 
 Action inputs:
@@ -151,17 +250,20 @@ Action inputs:
 - `languages`: space-separated list, for example `"de fr es"`
 - `all_languages`: `"true"` or `"false"`
 - `retranslate`: `"true"` or `"false"`
+- `engine`: `auto` (default), `argos`, or `google`
+- `sync_meta`: `"true"` (default) reconciles the manifest before translating
 - `card_file`: optional JS file containing `const TRANSLATIONS = { ... }`
 - `python_version`: optional, default `3.11`
 
-Full template with commit/push example:
-
-- `examples/translate-workflow-template.yml`
+The action installs `requirements.txt` (including `argostranslate`, unless you
+set `engine: google`) and caches downloaded argos models between runs.
 
 ## Development
 
 ```bash
+pip install -r requirements-dev.txt
 python3 -m py_compile translate.py
+pytest            # offline test suite (uses a fake translation backend)
 ```
 
 ## License

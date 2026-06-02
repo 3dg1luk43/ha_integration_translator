@@ -1,10 +1,18 @@
 name: "Translate Integration Strings"
 
+# Single workflow that does everything: it records contributor PR translations
+# in the manifest (so they are kept), then translates any keys whose English
+# source actually changed, and commits the result. Copy this one file into your
+# repository at .github/workflows/translate.yml.
+
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     paths:
-      - "custom_components/**/translations/en.json"
+      - "custom_components/**/translations/*.json"
+      - "custom_components/**/strings.json"
       - "custom_components/**/www/*.js"
 
 permissions:
@@ -13,17 +21,22 @@ permissions:
 jobs:
   translate:
     runs-on: ubuntu-latest
+    # Don't react to the workflow's own commits.
+    if: ${{ github.actor != 'github-actions[bot]' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
-      - name: Run translator action
+      - name: Reconcile manifest and translate
         uses: 3dg1luk43/ha_integration_translator/.github/actions/translate@main
         with:
           translations_dir: custom_components/ha_washdata/translations
           all_languages: "true"
+          # engine: auto = local argos where available, Google fallback elsewhere.
+          # Use "google" to skip the heavy argos download, or "argos" to force local.
+          engine: "auto"
           card_file: custom_components/ha_washdata/www/ha-washdata-card.js
 
       - name: Commit changes
@@ -32,5 +45,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git diff --cached --quiet && exit 0
-          git commit -m "chore: update translations"
+          git commit -m "chore: update translations and manifest"
           git push

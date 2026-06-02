@@ -1,2 +1,6 @@
-requests>=2.31.0
+# Primary, local/offline translation engine (heavy — pulls in ctranslate2).
+argostranslate>=1.9.0
+# Fallback engine for languages argos cannot reach.
 deep-translator>=1.11.4
+# Used to fetch the Home Assistant supported-language list.
+requests>=2.31.0
