@@ -1387,7 +1387,7 @@ def ensure_local_env():
 
     script = Path(sys.argv[0]).name
     print("\nDependencies are ready in .venv.")
-    print("Please re-run the script — it will use .venv automatically:")
+    print("Please re-run the script; it will use .venv automatically:")
     print(f"  python3 {script} " + " ".join(sys.argv[1:]))
     sys.exit(0)
 

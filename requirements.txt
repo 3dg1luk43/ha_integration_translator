@@ -1,4 +1,4 @@
-# Primary, local/offline translation engine (heavy — pulls in ctranslate2).
+# Primary, local/offline translation engine (heavy: pulls in ctranslate2).
 argostranslate>=1.9.0
 # Fallback engine for languages argos cannot reach.
 deep-translator>=1.11.4

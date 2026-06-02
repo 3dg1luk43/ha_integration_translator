@@ -9,10 +9,10 @@ This repository contains `translate.py`, a script that translates integration lo
 - Translates missing keys from `en.json` into target languages
 - Re-translates a key only when its English source actually changed
 - Removes keys deleted from English source files
-- **Local-first engine:** offline `argos-translate` (default, fast, no rate limits) with automatic fallback to Google — re-evaluated for every language, and per string: if argos breaks structure or returns the text untranslated, Google is tried for just that string
-- **Structural protection + validation:** preserves placeholders (`{entity}`, `{value}`), newline layout (`\n` / `\n\n`), and markdown/formatting (`**bold**`, `[links](url)`, `` `code` ``, HTML). Translations that drop or mangle any of these are retried, repaired, and — as a last resort — kept as the source string rather than committed broken
-- **Untranslated detection + conservative self-heal:** when a value comes back from the engine identical to English, the next engine in the chain is tried (argos → Google). Separately, **existing** values are self-healed only when they clearly contain an **English clause copied into a non-Latin-script translation** (Arabic, Cyrillic, Greek, CJK, Hebrew, Indic, …) — detected as a run of consecutive English prose words. This is deliberately conservative: it never re-translates a fully-translated value, technical Latin (`min_power`, `W`, `Wh`), or Latin-script languages, so good/contributor translations are not churned. A value that stays English after the whole chain is recorded in the manifest and not retried.
-- **Brand glossary (configurable):** terms like `Home Assistant`, `Android`, `iOS` are never translated (engines otherwise mangle brands, e.g. `WashData` → "Washington Data"). Add your own integration's names via `--glossary` (CLI) or the `glossary` action input — the built-in HA terms are always included.
+- **Local-first engine:** offline `argos-translate` (default, fast, no rate limits) with automatic fallback to Google, re-evaluated for every language and per string: if argos breaks structure or returns the text untranslated, Google is tried for just that string
+- **Structural protection + validation:** preserves placeholders (`{entity}`, `{value}`), newline layout (`\n` / `\n\n`), and markdown/formatting (`**bold**`, `[links](url)`, `` `code` ``, HTML). Translations that drop or mangle any of these are retried, repaired, and (as a last resort) kept as the source string rather than committed broken
+- **Untranslated detection + conservative self-heal:** when a value comes back from the engine identical to English, the next engine in the chain is tried (argos, then Google). Separately, **existing** values are self-healed only when they clearly contain an **English clause copied into a non-Latin-script translation** (Arabic, Cyrillic, Greek, CJK, Hebrew, Indic, and so on), detected as a run of consecutive English prose words. This is deliberately conservative: it never re-translates a fully-translated value, technical Latin (`min_power`, `W`, `Wh`), or Latin-script languages, so good/contributor translations are not churned. A value that stays English after the whole chain is recorded in the manifest and not retried.
+- **Brand glossary (configurable):** terms like `Home Assistant`, `Android`, `iOS` are never translated (engines otherwise mangle brands, for example `WashData` becoming "Washington Data"). Add your own integration's names via `--glossary` (CLI) or the `glossary` action input. The built-in HA terms are always included.
 - **Provenance manifest:** a sidecar `.translation-meta.json` records whether each value is machine-generated or human-edited, so contributor PR translations are not churned by automatic runs
 - Per-language translation locks for keys you want left alone unless English changes
 - Updates frontend card translation objects in JavaScript (`const TRANSLATIONS = { ... }`)
@@ -53,7 +53,7 @@ The auto-bootstrap is **disabled in CI** and can be turned off anywhere with
 
 ### CI/CD
 
-Use the bundled GitHub Action (see below) — it installs `requirements.txt` and
+Use the bundled GitHub Action (see below). It installs `requirements.txt` and
 caches argos models on the runner; no `.venv` is created.
 
 ## Usage
@@ -79,7 +79,7 @@ Options:
 ## Source of Truth (`en.json` vs `strings.json`)
 
 In a Home Assistant integration, `strings.json` is the canonical source and
-`translations/en.json` is generated from it — but they can drift. Before
+`translations/en.json` is generated from it, but they can drift. Before
 translating, the script compares them:
 
 - identical (or no `strings.json`): use `en.json` silently;
@@ -103,12 +103,36 @@ Argos downloads a small `en → <lang>` model on first use and caches it locally
 (`~/.local/share/argos-translate`). Argos also auto-pivots through English when
 the intermediate models are installed.
 
+## Keeping Translations Correct
+
+The script tries hard never to commit a broken or half-English translation:
+
+- **Structural validation.** Before accepting a translation it verifies that
+  placeholders (`{name}`), newline layout, markdown markers (`**bold**`, `__`,
+  `` `code` ``), links, HTML tags and leading/trailing whitespace all survive. If
+  any are lost it retries the string, attempts a positional repair of corrupted
+  placeholders, then falls back to the next engine in the chain, and as a last
+  resort keeps the English source rather than write something broken.
+- **Untranslated detection.** A value identical to its English source, or a
+  non-Latin translation that still contains a run of consecutive English words
+  (an English clause left in), is treated as not translated and routed to the
+  next engine in the chain. Such values are reported at the end of each language.
+- **Self-heal of existing files.** Existing values that still contain an English
+  clause are re-translated on the next run even when the English source is
+  unchanged, so a corpus of bad past translations heals itself. This is
+  conservative by design: snake_case identifiers (`min_power`), units (`W`,
+  `Wh`), glossary brands and Latin-script languages never trigger it, so good or
+  contributor translations are not churned. A value that stays English after the
+  whole engine chain is flagged in the manifest and not retried.
+- **Brand glossary.** Glossary terms are tokenized before translation, so engines
+  cannot alter them (see the glossary feature above).
+
 ## Protecting Contributor Translations
 
 Protection only blocks **unnecessary** changes. The guiding rule:
 
 > The script never overwrites a translation that is still valid for the current
-> English, but a **real translation need always wins** — if the English source
+> English, but a **real translation need always wins**: if the English source
 > changed, the key is re-translated even if it was locked or human-edited
 > (because the existing translation is now for outdated English).
 
@@ -127,7 +151,7 @@ The manifest is maintained from **both sides**:
 
 - the translator writes `origin: machine` for every value it generates;
 - `--sync-meta` (and the matching GitHub Action) scans the files and promotes any
-  value that changed outside the script — i.e. a merged contributor PR — to
+  value that changed outside the script (that is, a merged contributor PR) to
   `origin: human`.
 
 Recommended bootstrap once, then let the Action keep it current:
@@ -232,7 +256,7 @@ Copy the single workflow template into your repo at
 - `examples/translate-workflow-template.yml`
 
 It runs on pushes to your default branch that touch `en.json`, `strings.json`,
-translation files, or the card JS — so it covers both new English strings and
+translation files, or the card JS, so it covers both new English strings and
 merged contributor translation PRs. Minimal usage:
 
 ```yaml
@@ -273,7 +297,7 @@ Action inputs:
 - `sync_meta`: `"true"` (default) reconciles the manifest before translating
 - `card_file`: optional JS file containing `const TRANSLATIONS = { ... }`
 - `glossary`: brand/proper-noun terms never to translate (e.g. your integration's name), comma- or newline-separated; merged with the built-in HA terms
-- `source`: `en`, `strings`, or empty (auto) — which English source to use when `en.json` and `strings.json` differ (CI can't prompt, so set this if they can diverge)
+- `source`: `en`, `strings`, or empty (auto): which English source to use when `en.json` and `strings.json` differ (CI can't prompt, so set this if they can diverge)
 - `python_version`: optional, default `3.11`
 
 The action installs `requirements.txt` (including `argostranslate`, unless you
