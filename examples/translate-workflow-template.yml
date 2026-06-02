@@ -38,6 +38,13 @@ jobs:
           # Use "google" to skip the heavy argos download, or "argos" to force local.
           engine: "auto"
           card_file: custom_components/ha_washdata/www/ha-washdata-card.js
+          # Brand / proper nouns that must never be translated. Put YOUR
+          # integration's name(s) here (comma- or newline-separated). Built-in
+          # terms (Home Assistant, Android, iOS, HACS, MQTT) are always included.
+          glossary: "WashData"
+          # If your en.json and strings.json can differ, pick the source here
+          # (CI can't prompt). "strings" = Home Assistant's source of truth.
+          source: "strings"
 
       - name: Commit changes
         run: |

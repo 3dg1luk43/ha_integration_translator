@@ -97,6 +97,29 @@ _HTML_ENTITY_RE = re.compile(r"&[a-zA-Z#][a-zA-Z0-9]*;")
 _LINK_RE = re.compile(r"(!?)\[([^\]]+)\]\(([^)]+)\)")
 _BOLD_RE = re.compile(r"\*\*|__")
 
+# Brand / proper-noun glossary: terms that must never be translated (engines
+# otherwise mangle them, e.g. "WashData" -> "Washington Data"). Matched as whole
+# words and kept verbatim; they also don't count as untranslated English.
+# This base set is universal to HA integrations; integration-specific brands are
+# added at runtime via --glossary (see set_glossary / the GitHub Action input).
+DEFAULT_GLOSSARY = ("Home Assistant", "Android", "iOS", "HACS", "MQTT")
+
+
+def _build_glossary_re(terms):
+    cleaned = sorted({t.strip() for t in terms if t and t.strip()}, key=len, reverse=True)
+    if not cleaned:
+        return None
+    return re.compile(r"\b(?:" + "|".join(re.escape(t) for t in cleaned) + r")\b")
+
+
+_GLOSSARY_RE = _build_glossary_re(DEFAULT_GLOSSARY)
+
+
+def set_glossary(terms):
+    """Set the active glossary of terms that must never be translated."""
+    global _GLOSSARY_RE
+    _GLOSSARY_RE = _build_glossary_re(terms)
+
 # Markers compared during validation (each independently triggers fallback).
 # Only multi-char bold/code markers are checked: bare "*" and "_" are avoided
 # because they collide with snake_case identifiers (min_power), bullet lists,
@@ -121,6 +144,10 @@ def _protect(text):
 
     # 1. Inline code spans (contents must not be translated).
     text = _CODE_SPAN_RE.sub(lambda m: reg(m.group(0)), text)
+
+    # 1b. Glossary brand terms (kept verbatim, never translated).
+    if _GLOSSARY_RE is not None:
+        text = _GLOSSARY_RE.sub(lambda m: reg(m.group(0)), text)
 
     # 2. Links / images: keep "[" and "](url)" as markup, translate the text.
     def _link(m):
@@ -230,11 +257,15 @@ def apply_placeholder_fixes(source_text, translated_text):
     return result
 
 
+def _strip_protected(text):
+    """Remove protected tokens (placeholders/markup/code/urls) -> prose only."""
+    stripped, _ = _protect(text)
+    return _NUM_TOKEN_RE.sub(" ", stripped)
+
+
 def _has_translatable_text(source):
     """True if ``source`` has letters outside placeholders/markup."""
-    stripped, _ = _protect(source)
-    stripped = _NUM_TOKEN_RE.sub("", stripped)
-    return any(ch.isalpha() for ch in stripped)
+    return any(ch.isalpha() for ch in _strip_protected(source))
 
 
 def is_untranslated(source, translated):
@@ -246,6 +277,68 @@ def is_untranslated(source, translated):
     if source != translated:
         return False
     return _has_translatable_text(source)
+
+
+# Languages whose script is NOT Latin. Used to detect leftover English text
+# (partial translations). Matched by full code or leading subtag; any "*-Latn"
+# code (e.g. sr-Latn) is treated as Latin.
+NON_LATIN_LANGS = {
+    "ar", "fa", "ur", "ps", "sd", "ckb",                          # Arabic script
+    "ru", "uk", "bg", "sr", "mk", "be", "kk", "ky", "mn", "tt",   # Cyrillic
+    "ba", "cv", "tg", "ce",
+    "el",                                                          # Greek
+    "he", "yi",                                                   # Hebrew
+    "hy", "ka",                                                   # Armenian, Georgian
+    "zh", "ja", "ko",                                             # CJK
+    "th", "lo", "km", "my",                                       # SE Asian
+    "hi", "bn", "ta", "te", "ml", "kn", "mr", "gu", "pa", "or",   # Indic
+    "as", "ne", "si", "am", "dv",
+}
+
+_PROSE_WORD_RE = re.compile(r"^[A-Za-z]{3,}$")
+_WORD_STRIP_CHARS = ".,;:!?()[]{}\"'`/\\-–—…«»"
+
+
+def _is_non_latin_lang(lang_code):
+    lc = lang_code.lower()
+    if "latn" in lc:
+        return False  # explicitly Latin script (e.g. sr-Latn)
+    return lc in NON_LATIN_LANGS or lc.split("-")[0] in NON_LATIN_LANGS
+
+
+def _has_untranslated_english(text, lang_code, *, min_run=4):
+    """True if a non-Latin translation contains a run of >= ``min_run``
+    consecutive English prose words -- i.e. an English sentence/clause was left
+    untranslated inside it.
+
+    Deliberately conservative to avoid touching good translations: it only fires
+    on a run of *prose* words, so identifiers (``min_power``), acronyms/units
+    (all-caps or 1-2 chars like ``W``/``Wh``), placeholders, markup and glossary
+    brands -- all legitimate Latin content -- never trigger it.
+    """
+    if not _is_non_latin_lang(lang_code):
+        return False
+    prose = _strip_protected(text)
+    run = 0
+    for token in prose.split():
+        core = token.strip(_WORD_STRIP_CHARS)
+        if _PROSE_WORD_RE.match(core) and not core.isupper():
+            run += 1
+            if run >= min_run:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def looks_untranslated(source, translated, lang_code=None):
+    """Combined check: identical to English, or an English clause left inside a
+    non-Latin translation."""
+    if is_untranslated(source, translated):
+        return True
+    if lang_code is not None and _has_untranslated_english(translated, lang_code):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -493,14 +586,14 @@ def _engine_candidates(lines, lang_code, engine):
     return results
 
 
-def _finalize_candidate(source, translated):
+def _finalize_candidate(source, translated, lang_code):
     """Classify a candidate. Returns (status, text): ok | untranslated | invalid."""
     if validate_structure(source, translated):
         repaired = apply_placeholder_fixes(source, translated)
         if validate_structure(source, repaired):
             return "invalid", None
         translated = repaired
-    if is_untranslated(source, translated):
+    if looks_untranslated(source, translated, lang_code):
         return "untranslated", translated
     return "ok", translated
 
@@ -536,7 +629,7 @@ def translate_values(keys, sources, lang_code, engines):
         cand = _engine_candidates([lines[i] for i in pending], lang_code, engine)
         still = []
         for k, idx in enumerate(pending):
-            status, text = _finalize_candidate(lines[idx], cand[k])
+            status, text = _finalize_candidate(lines[idx], cand[k], lang_code)
             if status == "ok":
                 final[idx] = text
             elif status == "untranslated":
@@ -709,8 +802,13 @@ def _meta_get(section, lang, key):
     return section.get(lang, {}).get(key)
 
 
-def _meta_set(section, lang, key, *, src, val, origin):
-    section.setdefault(lang, {})[key] = {"src": src, "val": val, "origin": origin}
+def _meta_set(section, lang, key, *, src, val, origin, untranslated=False):
+    entry = {"src": src, "val": val, "origin": origin}
+    if untranslated:
+        # We produced this value but it still looks untranslated; record it so
+        # we don't re-attempt the same engine chain on every run.
+        entry["untranslated"] = True
+    section.setdefault(lang, {})[key] = entry
 
 
 def needs_translation(
@@ -752,6 +850,20 @@ def needs_translation(
 
     if translate_if_same_as_source and existing == en_text:
         return True  # value is still an untranslated copy of English
+
+    # Self-heal (conservative): re-translate only an existing value that still
+    # has an English clause copied into a non-Latin translation. This does NOT
+    # fire on fully-translated values, technical Latin terms, or Latin-script
+    # languages, so good translations are never churned. Bounded by the manifest
+    # so a value that stays English after the whole chain is not retried.
+    if _has_untranslated_english(existing, lang_code):
+        already_accepted = (
+            meta_entry is not None
+            and meta_entry.get("untranslated")
+            and meta_entry.get("val") == _hash(existing)
+        )
+        if not already_accepted:
+            return True
 
     if retranslate:
         protected = is_key_locked(key, lang_locks) or (
@@ -984,20 +1096,24 @@ def update_language_map(
         translated_texts = translate_values(batch_keys, batch_texts, lang_code, engines)
         for key, en_text, translated in zip(batch_keys, batch_texts, translated_texts):
             updated_map[key] = translated
+            # Flag (to bound self-heal retries) on the same condition self-heal
+            # triggers on: an English clause still copied into a non-Latin value.
+            still_eng = _has_untranslated_english(translated, lang_code)
             _meta_set(
                 meta_section, lang_code, key,
                 src=_hash(en_text), val=_hash(translated), origin="machine",
+                untranslated=still_eng,
             )
             did_change = True
-            if is_untranslated(en_text, translated):
+            if looks_untranslated(en_text, translated, lang_code):
                 untranslated.append(key)
 
     if untranslated:
         sample = ", ".join(untranslated[:10])
         more = "" if len(untranslated) <= 10 else f" (+{len(untranslated) - 10} more)"
         print(
-            f"  ⚠ {len(untranslated)} value(s) identical to English "
-            f"(possibly untranslated): {sample}{more}"
+            f"  ⚠ {len(untranslated)} value(s) still look untranslated "
+            f"(English text remains): {sample}{more}"
         )
 
     return updated_map, did_change
@@ -1060,10 +1176,9 @@ def sync_meta_section(meta_section, en_map, target_map, lang_code, lang_locks):
     return changed
 
 
-def run_sync_meta(translations_dir, languages, locks_by_lang, meta, card_file):
+def run_sync_meta(translations_dir, languages, locks_by_lang, meta, card_file, source_file):
     """Reconcile the manifest against all locale files and the card object."""
-    en_file = translations_dir / "en.json"
-    en_flat = flatten_dict(load_json(en_file)) if en_file.exists() else {}
+    en_flat = flatten_dict(load_json(source_file)) if source_file.exists() else {}
 
     changed = False
     for lang_code in languages:
@@ -1290,6 +1405,97 @@ def fetch_ha_languages():
 # ---------------------------------------------------------------------------
 
 
+def _count_diff(a, b):
+    """Number of keys whose value differs between two flat maps (added/removed/changed)."""
+    return sum(1 for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
+def decide_source(source_arg, en_flat, strings_flat, *, interactive=False, prompt=None, warn=None):
+    """Pure decision: return 'en', 'strings', or None (no usable source).
+
+    ``en_flat``/``strings_flat`` are flat maps or ``None`` when the file is
+    missing. ``--source en|strings`` forces the choice; ``auto`` uses en.json
+    when the files match (or strings.json is absent), and on a mismatch either
+    asks via ``prompt`` (interactive) or falls back to en.json after ``warn``
+    (CI / non-interactive).
+    """
+    en_present = en_flat is not None
+    strings_present = strings_flat is not None
+
+    if source_arg == "strings":
+        return "strings" if strings_present else None
+    if source_arg == "en":
+        return "en" if en_present else ("strings" if strings_present else None)
+
+    # auto
+    if not strings_present:
+        return "en" if en_present else None
+    if not en_present:
+        return "strings"
+    if en_flat == strings_flat:
+        return "en"
+
+    # The files differ.
+    if interactive and prompt is not None:
+        return prompt()
+    if warn is not None:
+        warn()
+    return "en"
+
+
+def _prompt_source(diff_count, strings_file):
+    print(f"\nen.json and {strings_file.name} differ in {diff_count} key(s).")
+    print("  strings.json is Home Assistant's source of truth; en.json is the shipped English translation.")
+    while True:
+        ans = input("Use [s]trings.json or [e]n.json as the translation source? [s/e]: ").strip().lower()
+        if ans in ("s", "strings"):
+            return "strings"
+        if ans in ("e", "en"):
+            return "en"
+        print("  Please enter 's' or 'e'.")
+
+
+def resolve_source(translations_dir, args):
+    """Resolve the English source. Returns (label, file, flat_map) or None."""
+    en_file = translations_dir / "en.json"
+    strings_file = (
+        Path(args.strings_file) if args.strings_file
+        else translations_dir.parent / "strings.json"
+    )
+
+    def _safe_flat(path):
+        try:
+            return flatten_dict(load_json(path)) if path.exists() else None
+        except Exception as exc:
+            print(f"Warning: could not parse {path}: {exc}")
+            return None
+
+    en_flat = _safe_flat(en_file)
+    strings_flat = _safe_flat(strings_file)
+    diff = _count_diff(en_flat, strings_flat) if en_flat is not None and strings_flat is not None else 0
+    interactive = sys.stdin.isatty() and not is_ci_environment()
+
+    def _warn():
+        print(
+            f"Warning: en.json and {strings_file.name} differ ({diff} key(s)) but --source "
+            "was not set; using en.json. Set --source en|strings (or the action 'source' "
+            "input) to choose explicitly."
+        )
+
+    choice = decide_source(
+        args.source, en_flat, strings_flat,
+        interactive=interactive,
+        prompt=lambda: _prompt_source(diff, strings_file),
+        warn=_warn,
+    )
+    if choice is None:
+        print("Error: no translation source found (need en.json or strings.json).")
+        return None
+    if choice == "strings":
+        return "strings.json", strings_file, strings_flat
+    return "en.json", en_file, en_flat
+
+
 def resolve_languages(args, translations_dir, ha_languages):
     if args.all_languages:
         languages = set(ha_languages)
@@ -1327,11 +1533,23 @@ def build_arg_parser():
     p.add_argument("--meta-file", dest="meta_file",
                    help=f"Sidecar provenance manifest; defaults to "
                         f"<translations_dir>/{DEFAULT_META_FILENAME}")
+    p.add_argument("--strings-file", dest="strings_file",
+                   help="Path to the integration's strings.json; defaults to "
+                        "<translations_dir>/../strings.json")
+    p.add_argument("--source", dest="source", choices=["auto", "en", "strings"],
+                   default="auto",
+                   help="Which English source to translate from when en.json and "
+                        "strings.json differ. 'auto' (default) asks interactively, or "
+                        "uses en.json non-interactively; set 'en'/'strings' in CI.")
     p.add_argument("--sync-meta", dest="sync_meta", action="store_true",
                    help="Reconcile the manifest with files on disk (no translation). "
                         "Run this from a GitHub Action after a translation PR is merged.")
     p.add_argument("--card-only", dest="card_only", action="store_true",
                    help="Process only card translations, skip locale JSON.")
+    p.add_argument("--glossary", dest="glossary", default="",
+                   help="Extra terms never to translate (brand / proper nouns), "
+                        "separated by commas or newlines. Merged with the built-in "
+                        f"terms ({', '.join(DEFAULT_GLOSSARY)}).")
     p.add_argument("--no-bootstrap", dest="no_bootstrap", action="store_true",
                    help="Do not auto-create/use a local .venv or install dependencies.")
     return p
@@ -1343,14 +1561,21 @@ def main():
 
     args = build_arg_parser().parse_args()
 
+    # Merge integration-specific glossary terms with the built-in base set.
+    extra_terms = re.split(r"[,\n]", args.glossary) if args.glossary else []
+    set_glossary(list(DEFAULT_GLOSSARY) + extra_terms)
+
     translations_dir = Path(args.translations_dir)
-    en_file = translations_dir / "en.json"
     locks_file = Path(args.locks_file) if args.locks_file else translations_dir / DEFAULT_LOCKS_FILENAME
     meta_file = Path(args.meta_file) if args.meta_file else translations_dir / DEFAULT_META_FILENAME
 
-    if not en_file.exists():
-        print(f"Error: {en_file} not found.")
+    # Choose the English source (en.json vs strings.json) -- interactive prompt
+    # on a mismatch, or the --source parameter in CI.
+    source = resolve_source(translations_dir, args)
+    if source is None:
         return 1
+    source_label, source_file, _ = source
+    print(f"Using {source_label} as the translation source ({source_file}).")
 
     ha_languages = fetch_ha_languages()
 
@@ -1376,7 +1601,7 @@ def main():
     # --- Manifest reconciliation mode (no translation) ---------------------
     if args.sync_meta:
         print("Running manifest reconciliation (--sync-meta)...")
-        run_sync_meta(translations_dir, languages, locked_keys_by_lang, meta, card_file)
+        run_sync_meta(translations_dir, languages, locked_keys_by_lang, meta, card_file, source_file)
         save_meta(meta_file, meta)
         print(f"Manifest written to {meta_file}")
         return 0
@@ -1384,8 +1609,8 @@ def main():
     engine = EngineResolver(args.engine)
 
     if not args.card_only:
-        changed_keys_in_en, en_flat = get_git_diff_keys(str(en_file))
-        print(f"Found {len(changed_keys_in_en)} changed/added keys in en.json")
+        changed_keys_in_en, en_flat = get_git_diff_keys(str(source_file))
+        print(f"Found {len(changed_keys_in_en)} changed/added keys in {source_label}")
 
         for lang_code in languages:
             engines = engine.chain_for_lang(lang_code)

@@ -46,6 +46,14 @@ def drop_first_token(text):
     return text.replace("{0}", "", 1)
 
 
+@pytest.fixture(autouse=True)
+def _reset_glossary():
+    """Keep the module-level glossary at its default across tests."""
+    translate.set_glossary(translate.DEFAULT_GLOSSARY)
+    yield
+    translate.set_glossary(translate.DEFAULT_GLOSSARY)
+
+
 # ---------------------------------------------------------------------------
 # Structural protection: protect / restore round-trip
 # ---------------------------------------------------------------------------
@@ -134,6 +142,63 @@ def test_is_untranslated_ignores_placeholder_only():
     assert not translate.is_untranslated("**{x}**", "**{x}**")
 
 
+def test_is_non_latin_lang():
+    for code in ("ar", "fa", "ru", "el", "he", "zh-Hans", "zh-Hant", "ja", "ko", "hi", "uk"):
+        assert translate._is_non_latin_lang(code), code
+    for code in ("de", "fr", "es", "en", "pt-BR", "sr-Latn", "cs"):
+        assert not translate._is_non_latin_lang(code), code
+
+
+def test_untranslated_english_detects_clause_in_arabic():
+    # A full English clause left inside otherwise-Arabic text (brand stripped).
+    val = "تطبيق نظام التشغيل. Android companion app notification channel for status."
+    assert translate._has_untranslated_english(val, "ar")
+
+
+def test_untranslated_english_ok_when_fully_translated():
+    val = "هذا نص عربي مترجم بالكامل بدون أي إنجليزية على الإطلاق هنا."
+    assert not translate._has_untranslated_english(val, "ar")
+
+
+def test_untranslated_english_ignores_identifiers_units_brands():
+    # snake_case identifiers, units and glossary brands are legitimate Latin
+    # content and must NOT be treated as untranslated.
+    assert not translate._has_untranslated_english(
+        "اضبط min_power و off_delay و watchdog_interval هنا.", "ar"
+    )
+    assert not translate._has_untranslated_english("القيمة W Wh kWh هنا.", "ar")
+    assert not translate._has_untranslated_english("افتح Home Assistant على Android هنا.", "ar")
+
+
+def test_untranslated_english_skipped_for_latin_target():
+    val = "Send the reminder before the estimated end."
+    assert not translate._has_untranslated_english(val, "de")
+
+
+def test_glossary_default_terms_protected_roundtrip():
+    text = "Open it on Android via Home Assistant using MQTT."
+    protected, slots = translate._protect(text)
+    assert "Android" not in protected and "Home Assistant" not in protected
+    assert translate._restore(protected, slots) == text
+
+
+def test_set_glossary_adds_custom_terms():
+    # A custom brand isn't protected by default...
+    protected, _ = translate._protect("Open WashData now")
+    assert "WashData" in protected
+    # ...but becomes protected once added to the glossary.
+    translate.set_glossary(list(translate.DEFAULT_GLOSSARY) + ["WashData"])
+    protected, slots = translate._protect("Open WashData now")
+    assert "WashData" not in protected
+    assert translate._restore(protected, slots) == "Open WashData now"
+
+
+def test_empty_glossary_is_safe():
+    translate.set_glossary([])
+    protected, slots = translate._protect("Open Android now")
+    assert translate._restore(protected, slots) == "Open Android now"
+
+
 # ---------------------------------------------------------------------------
 # Structure-preserving translation
 # ---------------------------------------------------------------------------
@@ -178,6 +243,18 @@ def test_translate_values_keeps_untranslated_when_no_engine_improves():
     # reported as identical-to-English by update_language_map).
     out = translate.translate_values(["k"], ["Status"], "de", [FakeBackend(transform=lambda s: s)])
     assert out[0] == "Status"
+
+
+def test_translate_values_partial_english_triggers_fallback_for_non_latin():
+    # argos leaves an English sentence (non-Latin target) -> falls back to the
+    # engine that produces non-Latin output.
+    argos = FakeBackend(name="argos", transform=lambda s: s)  # echoes English
+    google = FakeBackend(name="google", transform=lambda s: "نص عربي مترجم تماما هنا")
+    out = translate.translate_values(
+        ["k"], ["Android companion app notification channel."], "ar", [argos, google]
+    )
+    assert out[0] == "نص عربي مترجم تماما هنا"
+    assert google.calls  # fallback engine was used
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +308,49 @@ def test_needs_retranslate_overwrites_plain_machine():
 
 def test_needs_untranslated_copy_of_source():
     assert _needs(existing="Hello", same_as_source=True)
+
+
+def test_needs_selfheal_english_clause_in_non_latin():
+    # An English clause left inside a non-Latin value -> re-translate even though
+    # the English source is unchanged and there is no manifest entry.
+    assert _needs(
+        en="Channel for notifications.",
+        existing="companion app notification channel for status updates here",
+        lang="hi",
+    )
+
+
+def test_needs_selfheal_partial_english_in_arabic():
+    assert _needs(
+        en="Channel for notifications.",
+        existing="بعض النص Android companion app notification channel for status updates.",
+        lang="ar",
+    )
+
+
+def test_needs_no_selfheal_for_technical_latin_in_arabic():
+    # Good Arabic value containing only identifiers/units must NOT be re-translated.
+    assert not _needs(
+        en="Tuning hint.",
+        existing="تغيير min_power: {x}W إلى {y}W (لن يطبق تلقائيا).",
+        lang="ar",
+    )
+
+
+def test_needs_no_selfheal_for_latin_target():
+    # Latin-script target is never self-healed (cognate messes undetectable).
+    assert not _needs(en="WashData Auto-Tune", existing="Washington Data Auto- Tune", lang="cs")
+
+
+def test_needs_no_selfheal_when_accepted_untranslatable():
+    existing = "this text was not translated correctly here at all"
+    meta = {"untranslated": True, "val": translate._hash(existing), "src": translate._hash("x")}
+    assert not _needs(en="x", existing=existing, lang="hi", meta=meta, retranslate=False)
+
+
+def test_needs_no_selfheal_for_good_translation():
+    meta = {"origin": "machine", "val": translate._hash("नमस्ते"), "src": translate._hash("Hello")}
+    assert not _needs(en="Hello", existing="नमस्ते", lang="hi", meta=meta)
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +520,57 @@ def test_resolver_argos_unavailable_falls_back(monkeypatch):
 # ---------------------------------------------------------------------------
 # Locks loading
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Source selection (en.json vs strings.json)
+# ---------------------------------------------------------------------------
+
+
+def test_count_diff():
+    assert translate._count_diff({"a": "1", "b": "2"}, {"a": "1", "b": "2"}) == 0
+    assert translate._count_diff({"a": "1"}, {"a": "2"}) == 1
+    assert translate._count_diff({"a": "1"}, {"a": "1", "b": "2"}) == 1
+
+
+def test_decide_source_explicit():
+    en, st = {"a": "1"}, {"a": "2"}
+    assert translate.decide_source("strings", en, st) == "strings"
+    assert translate.decide_source("en", en, st) == "en"
+    assert translate.decide_source("strings", en, None) is None  # strings missing
+
+
+def test_decide_source_auto_identical_uses_en():
+    en = st = {"a": "1"}
+    assert translate.decide_source("auto", en, st) == "en"
+
+
+def test_decide_source_auto_missing_strings_uses_en():
+    assert translate.decide_source("auto", {"a": "1"}, None) == "en"
+
+
+def test_decide_source_auto_missing_en_uses_strings():
+    assert translate.decide_source("auto", None, {"a": "1"}) == "strings"
+
+
+def test_decide_source_auto_diff_interactive_prompts():
+    en, st = {"a": "1"}, {"a": "2"}
+    got = translate.decide_source("auto", en, st, interactive=True, prompt=lambda: "strings")
+    assert got == "strings"
+
+
+def test_decide_source_auto_diff_noninteractive_warns_and_uses_en():
+    warned = []
+    en, st = {"a": "1"}, {"a": "2"}
+    got = translate.decide_source(
+        "auto", en, st, interactive=False, warn=lambda: warned.append(True)
+    )
+    assert got == "en"
+    assert warned  # the warning was emitted
+
+
+def test_decide_source_auto_no_files():
+    assert translate.decide_source("auto", None, None) is None
 
 
 def test_load_translation_locks_wrapper(tmp_path):

@@ -38,6 +38,14 @@ inputs:
     description: "Optional card JS path containing const TRANSLATIONS = { ... }"
     required: false
     default: ""
+  glossary:
+    description: "Brand / proper-noun terms that must never be translated (e.g. your integration name), comma- or newline-separated. Merged with built-in terms (Home Assistant, Android, iOS, HACS, MQTT)."
+    required: false
+    default: ""
+  source:
+    description: "Which English source to translate from when en.json and strings.json differ: 'en', 'strings', or '' (auto -> en.json in CI). CI is non-interactive, so set this explicitly if they can diverge."
+    required: false
+    default: ""
   python_version:
     description: "Python version used in runner setup"
     required: false
@@ -77,6 +85,8 @@ runs:
         ENGINE: ${{ inputs.engine }}
         SYNC_META: ${{ inputs.sync_meta }}
         CARD_FILE: ${{ inputs.card_file }}
+        GLOSSARY: ${{ inputs.glossary }}
+        SOURCE: ${{ inputs.source }}
       run: |
         set -euo pipefail
 
@@ -99,6 +109,9 @@ runs:
         if [[ -n "$CARD_FILE" ]]; then
           COMMON+=(--card-file "$CARD_FILE")
         fi
+        if [[ -n "$SOURCE" ]]; then
+          COMMON+=(--source "$SOURCE")
+        fi
 
         # 1. Record contributor PR edits in the manifest (human provenance).
         if [[ "$SYNC_META" == "true" ]]; then
@@ -110,6 +123,9 @@ runs:
         CMD=(python "$SCRIPT_PATH" "${COMMON[@]}" --engine "$ENGINE")
         if [[ "$RETRANSLATE" == "true" ]]; then
           CMD+=(--retranslate)
+        fi
+        if [[ -n "$GLOSSARY" ]]; then
+          CMD+=(--glossary "$GLOSSARY")
         fi
         echo "Running: ${CMD[*]}"
         "${CMD[@]}"
